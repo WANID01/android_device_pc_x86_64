@@ -1,0 +1,125 @@
+From 4ba8cf6c17bb28221f0c6ebeeee42320f938a9e9 Mon Sep 17 00:00:00 2001
+From: WANID01 <87649733+WANID01@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 15:12:56 +0000
+Subject: [PATCH] audio: always select the front mic
+
+The PC's front-panel microphone is the primary input. Select its ALSA
+capture source for primary input streams instead of restoring the rear
+microphone source.
+
+Co-authored-by: copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>
+---
+ audio/aidl/default/alsa/Mixer.cpp            | 54 ++++++++++++++++++++
+ audio/aidl/default/alsa/Mixer.h              |  6 +++
+ audio/aidl/default/primary/StreamPrimary.cpp |  7 +++
+ 3 files changed, 67 insertions(+)
+
+diff --git a/audio/aidl/default/alsa/Mixer.cpp b/audio/aidl/default/alsa/Mixer.cpp
+index cd9287d..52cfbc6 100644
+--- a/audio/aidl/default/alsa/Mixer.cpp
++++ b/audio/aidl/default/alsa/Mixer.cpp
+@@ -154,6 +154,60 @@ ndk::ScopedAStatus Mixer::setMicMute(bool muted) {
+     return setMixerControlMute(MIC_SWITCH, muted);
+ }
+ 
++ndk::ScopedAStatus Mixer::setMicSource(const std::string& source) {
++    if (!isValid()) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
++    }
++
++    std::lock_guard l(mMixerAccess);
++    std::vector<struct mixer_ctl*> sourceControls;
++    for (unsigned int i = 0; i < mixer_get_num_ctls(mMixer); ++i) {
++        struct mixer_ctl* ctl = mixer_get_ctl(mMixer, i);
++        const char* name = mixer_ctl_get_name(ctl);
++        if (mixer_ctl_get_type(ctl) != MIXER_CTL_TYPE_ENUM || name == nullptr ||
++            (std::string(name).find("Capture Source") == std::string::npos &&
++             std::string(name).find("Input Source") == std::string::npos)) {
++            continue;
++        }
++
++        for (unsigned int j = 0; j < mixer_ctl_get_num_enums(ctl); ++j) {
++            const char* option = mixer_ctl_get_enum_string(ctl, j);
++            if (option != nullptr && source == option) {
++                sourceControls.push_back(ctl);
++                break;
++            }
++        }
++    }
++    if (sourceControls.empty()) {
++        LOG(WARNING) << __func__ << ": no capture-source control supports " << source;
++        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++    }
++
++    std::vector<MicSourceControlState> previousValues;
++    for (struct mixer_ctl* sourceControl : sourceControls) {
++        const int value = mixer_ctl_get_value(sourceControl, 0);
++        if (value < 0) {
++            LOG(ERROR) << __func__ << ": failed to read current capture source, err=" << value;
++            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
++        }
++        previousValues.push_back({sourceControl, value});
++        if (int err = mixer_ctl_set_enum_by_string(sourceControl, source.c_str()); err != 0) {
++            LOG(ERROR) << __func__ << ": failed to select " << source << ", err=" << err;
++            for (const auto& previous : previousValues) {
++                if (int restoreErr = mixer_ctl_set_value(previous.ctl, 0, previous.value);
++                    restoreErr != 0) {
++                    LOG(ERROR) << __func__ << ": failed to roll back capture source, err="
++                               << restoreErr;
++                }
++            }
++            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
++        }
++    }
++    LOG(INFO) << __func__ << ": selected " << source << " on " << sourceControls.size()
++              << " capture-source control(s)";
++    return ndk::ScopedAStatus::ok();
++}
++
+ ndk::ScopedAStatus Mixer::setVolumes(const std::vector<float>& volumes) {
+     struct mixer_ctl* mctl;
+     RETURN_STATUS_IF_ERROR(findControl(Mixer::HW_VOLUME, &mctl));
+diff --git a/audio/aidl/default/alsa/Mixer.h b/audio/aidl/default/alsa/Mixer.h
+index 41f19a8..aae2828 100642
+--- a/audio/aidl/default/alsa/Mixer.h
++++ b/audio/aidl/default/alsa/Mixer.h
+@@ -48,6 +48,7 @@ class Mixer {
+     ndk::ScopedAStatus setMasterVolume(float volume);
+     ndk::ScopedAStatus setMicGain(float gain);
+     ndk::ScopedAStatus setMicMute(bool muted);
++    ndk::ScopedAStatus setMicSource(const std::string& source);
+     ndk::ScopedAStatus setVolumes(const std::vector<float>& volumes);
+ 
+   private:
+@@ -80,6 +81,11 @@ class Mixer {
+             REQUIRES(mMixerAccess);
+     int setMixerControlValue(struct mixer_ctl* ctl, int value) REQUIRES(mMixerAccess);
+ 
++    struct MicSourceControlState {
++        struct mixer_ctl* ctl;
++        int value;
++    };
++
+     // Since ALSA functions do not use internal locking, enforce thread safety at our level.
+     std::mutex mMixerAccess;
+     // The mixer object is owned by ALSA and will be released when the mixer is closed.
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index ac0d302..5761401 100642
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -153,6 +153,13 @@ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& de
+         std::lock_guard l(mLock);
+         mAlsaDeviceId = useStubDriver ? kStubDeviceId : getCardAndDeviceId(devices);
+     }
++    if (mIsInput) {
++        const auto status = primary::PrimaryMixer::getInstance().setMicSource("Front Mic");
++        if (!status.isOk()) {
++            LOG(WARNING) << __func__ << ": could not update analog mic source"
++                         << " for the connected input: " << status.getDescription();
++        }
++    }
+     if (!devices.empty()) {
+         auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
+         if (streamDataProcessor != nullptr) {
+-- 
+2.56.1
